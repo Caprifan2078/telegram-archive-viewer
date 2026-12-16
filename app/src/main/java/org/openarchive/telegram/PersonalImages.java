@@ -77,10 +77,21 @@ final class PersonalImages {
         synchronized(memory){Bitmap cached=memory.get(file);if(cached!=null&&!cached.isRecycled())return cached;}
         File source=new File(new File(ctx.getFilesDir(),DIR),file);
         if(!source.isFile())return null;
-        BitmapFactory.Options opts=new BitmapFactory.Options();opts.inSampleSize=2;
-        Bitmap loaded=BitmapFactory.decodeFile(source.getAbsolutePath(),opts);
-        if(loaded==null)return null;
-        synchronized(memory){memory.put(file,loaded);}return loaded;
+        try{
+            // Restored backups may contain a tiny JPEG with huge pixel dimensions.
+            // Read the bounds first and downscale while decoding so it can never
+            // allocate a multi-hundred-megabyte bitmap.
+            BitmapFactory.Options bounds=new BitmapFactory.Options();bounds.inJustDecodeBounds=true;
+            BitmapFactory.decodeFile(source.getAbsolutePath(),bounds);
+            int width=bounds.outWidth,height=bounds.outHeight;
+            if(width<1||height<1||width>65535||height>65535)return null;
+            int max=Math.max(width,height),sample=1;
+            while(max/sample>2048)sample*=2;
+            BitmapFactory.Options opts=new BitmapFactory.Options();opts.inSampleSize=sample;
+            Bitmap loaded=BitmapFactory.decodeFile(source.getAbsolutePath(),opts);
+            if(loaded==null)return null;
+            synchronized(memory){memory.put(file,loaded);}return loaded;
+        }catch(OutOfMemoryError|RuntimeException error){return null;}
     }
     static Bitmap circularCached(Context ctx,String file,int size){
         if(file==null||size<1||size>512)return null;
