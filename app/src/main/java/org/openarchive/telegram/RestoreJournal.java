@@ -152,6 +152,7 @@ final class RestoreJournal {
         JSONObject data=new JSONObject(new String(bytes,"UTF-8"));
         if(data.getInt("version")!=1)throw new IOException("Неизвестная версия журнала");
         String id=data.getString("id");
+        try{
         if(!path.getName().equals("restore-"+id+".json")||!id.matches("[a-f0-9]{32}"))throw new IOException("Повреждённый журнал");
         JSONArray keys=data.getJSONArray("dbKeys"),assets=data.getJSONArray("assets");
         JSONArray registry=new JSONArray(prefs.getString("archive_registry","[]"));
@@ -200,6 +201,6 @@ final class RestoreJournal {
         }
         cleanCache(ctx,id);
         if(!path.delete())throw new IOException("Не удалось удалить закрытый журнал");
-        ACTIVE.remove(id);
+        }finally{ACTIVE.remove(id);}
     }
 }
