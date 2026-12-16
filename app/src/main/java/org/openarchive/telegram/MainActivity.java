@@ -150,7 +150,7 @@ public class MainActivity extends Activity {
     private String screen="chat",mediaKind="all",q="",byAuthor="",mine="",returnScreen="";
     private boolean deep=false,onlyMedia=false,importing=false;
     private int chatOffset=0,searchOffset=0,mediaOffset=0,favOffset=0,total=0,loadToken=0;
-    private long highlightId=-1;private long lastVisibleMessage=-1;private int lastVisibleTop=0;private final Map<Long,View> renderedMessageViews=new HashMap<>();private long pendingRestoreId=-1;private int pendingRestoreTop=0;private boolean restoringBackup=false;private boolean fullBackupMode=true;private char[] backupPassword=null;private String selectedBackupName="";
+    private long highlightId=-1;private long lastVisibleMessage=-1;private int lastVisibleTop=0;private final Map<Long,View> renderedMessageViews=new HashMap<>();private long pendingRestoreId=-1;private int pendingRestoreTop=0;private boolean restoringBackup=false;private boolean fullBackupMode=true;private char[] backupPassword=null;private String selectedBackupName="";private boolean pendingBackupEncrypted=false,pendingBackupExport=false;
     private String info="";
     private boolean analyticsCommonWords=false;
     private String analyticsUnit="month",analyticsSelectedAuthor="";
@@ -178,6 +178,7 @@ public class MainActivity extends Activity {
             new FontDialog.Builder(this).setTitle("Не завершено восстановление")
                 .setMessage("Автоматическая безопасная очистка не удалась. Данные не удалены. " +
                     "Перед следующим запуском сохраните резервную копию и обратитесь к журналу ошибок: " + recovery.getMessage())
+                .setNeutralButton("Повторить",(dialog,which)->recreate())
                 .setPositiveButton("Закрыть",(dialog,which)->finish())
                 .setCancelable(false).show();
             return;
@@ -194,6 +195,11 @@ public class MainActivity extends Activity {
             dualSecondName=state.getString("ta_dual_second_name","");
             dualYear=Math.max(1,Math.min(9999,state.getInt("ta_dual_year",LocalDate.now().getYear())));
             dualMonth=Math.max(0,Math.min(12,state.getInt("ta_dual_month",0)));
+            fullBackupMode=state.getBoolean("ta_backup_full",true);
+            pendingBackupEncrypted=state.getBoolean("ta_backup_encrypted",false);
+            pendingBackupExport=state.getBoolean("ta_backup_picker",false);
+            selectedBackupName=state.getString("ta_backup_name","");
+            pendingMessageText=state.getString("ta_pending_message_text",null);
         }
         loadArchiveRegistry();
         savedStore=new SavedStore(this);
@@ -214,6 +220,14 @@ public class MainActivity extends Activity {
         state.putString("ta_dual_second_name",dualSecondName);
         state.putInt("ta_dual_year",dualYear);
         state.putInt("ta_dual_month",dualMonth);
+        // Non-secret backup/picker flags survive Activity recreation. The password itself is
+        // never written to the Bundle: if it is missing after recreation the export fails closed
+        // and asks for it again instead of silently writing an unencrypted archive.
+        state.putBoolean("ta_backup_full",fullBackupMode);
+        state.putBoolean("ta_backup_encrypted",pendingBackupEncrypted);
+        state.putBoolean("ta_backup_picker",pendingBackupExport);
+        state.putString("ta_backup_name",selectedBackupName);
+        if(pendingMessageText!=null&&pendingMessageText.length()<=200000)state.putString("ta_pending_message_text",pendingMessageText);
         super.onSaveInstanceState(state);
     }
     private void loadAppearance(){
@@ -1891,12 +1905,24 @@ public class MainActivity extends Activity {
         if((request==60||request==61||request==62)&&result==RESULT_OK&&data!=null&&data.getData()!=null){applyPersonalImage(data.getData(),request);return;}
         if(request==44&&result==RESULT_OK&&data!=null&&data.getData()!=null){dryRunSelected(data.getData());return;}
         if(request==43&&result==RESULT_OK&&data!=null&&data.getData()!=null){verifyBackup(data.getData());return;}
-        if((request==41||request==42)&&result==RESULT_OK&&data!=null&&data.getData()!=null){
-            if(request==42)askRestorePassword(data.getData());else{
-                selectedBackupName=displayDocumentName(data.getData());
-                status.setText("Сохраняю «"+selectedBackupName+"» в выбранную через Android папку…");
-                backupAction(data.getData(),false);
-            }return;
+        if(request==41){
+            pendingBackupExport=false;
+            if(result!=RESULT_OK||data==null||data.getData()==null){pendingBackupEncrypted=false;clearBackupPassword();return;}
+            Uri dest=data.getData();
+            selectedBackupName=displayDocumentName(dest);
+            boolean encrypt=pendingBackupEncrypted;
+            if(encrypt&&backupPassword==null){
+                // Password is intentionally not stored in saved state. Ask again; never fall back
+                // to writing an unencrypted archive when the user requested encryption.
+                promptBackupPasswordFor(dest);
+                return;
+            }
+            status.setText("Сохраняю «"+selectedBackupName+"» в выбранную через Android папку…");
+            startBackupExport(dest,encrypt);
+            return;
+        }
+        if(request==42&&result==RESULT_OK&&data!=null&&data.getData()!=null){
+            askRestorePassword(data.getData());return;
         }
         if(request==28&&result==RESULT_OK&&data!=null&&data.getData()!=null){
             Uri uri=data.getData();
@@ -1951,6 +1977,7 @@ public class MainActivity extends Activity {
                 });
             }catch(Exception error){
                 ArchiveFileImport.deleteTree(new java.io.File(new java.io.File(getFilesDir(),"telegram_imports"),key));
+                deleteDatabase("telegram_"+key+".db");
                 runOnUiThread(()->{importing=false;folderButton.setEnabled(true);status.setText("Ошибка архива: "+error.getMessage());});
             }
         });
@@ -2494,8 +2521,11 @@ public class MainActivity extends Activity {
         else for(String token:find.split("[^\\p{L}\\p{N}]+"))if(!token.isEmpty())needles.add(token.toLowerCase(Locale.ROOT));
         for(String needle:needles){int from=0,n=0,at;
             while(!needle.isEmpty()&&(at=hay.indexOf(needle,from))>=0&&n++<30){
-                span.setSpan(new BackgroundColorSpan(0xffa37528),at,at+needle.length(),Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-                from=at+needle.length();
+                // Unicode lower-casing can change string length (e.g. "İ" -> "i\u0307"),
+                // so indices from the folded text must be clamped to the original body.
+                int end=Math.min(body.length(),at+needle.length());
+                if(at<body.length()&&end>at)span.setSpan(new BackgroundColorSpan(0xffa37528),at,end,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+                from=Math.max(at+needle.length(),at+1);
             }
         }return span;
     }
@@ -4437,7 +4467,8 @@ public class MainActivity extends Activity {
     }
     private String formatTime(int s){return String.format(Locale.ROOT,"%d:%02d",s/60,s%60);}
     private void loadDuration(String path,TextView target){
-        String cached=durations.get(path);if(cached!=null){target.setText(cached);return;}
+        final String archivePrefix=activeKey+"|";
+        String cached=durations.get(archivePrefix+path);if(cached!=null){target.setText(cached);return;}
         if(folder==null)return;DocumentFolder current=folder;int token=loadToken;
         mediaWorker.execute(()->{
             String time="00:00";
@@ -4445,7 +4476,7 @@ public class MainActivity extends Activity {
                 try{reader.setDataSource(this,uri);String raw=reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
                     if(raw!=null)time=formatTime((int)(Long.parseLong(raw)/1000));}finally{reader.release();}
             }}catch(Exception ignored){}
-            String result=time;durations.put(path,result);
+            String result=time;durations.put(archivePrefix+path,result);
             runOnUiThread(()->{if(token==loadToken)target.setText(result);});
         });
     }
@@ -4777,8 +4808,12 @@ public class MainActivity extends Activity {
         new FontDialog.Builder(this).setTitle("Создать резервную копию")
             .setMessage("Для переноса на ДРУГОЙ ТЕЛЕФОН выбирай ПОЛНУЮ копию. Она включает медиа чатов, аватары, обои, избранное, цитаты, этапы истории и файлы заметок. Компактная копия сохраняет базы и настройки, но НЕ переносит медиа и файлы заметок. Проверь копию перед удалением оригиналов.")
             .setItems(new String[]{"ПЕРЕЕЗД · Полная копия со всеми медиа и заметками","КОМПАКТНАЯ · Без медиа и вложений заметок"},(dlg,choice)->{
+                clearBackupPassword();pendingBackupEncrypted=false;
                 fullBackupMode=choice==0;askBackupPassword();
             }).show();
+    }
+    private void clearBackupPassword(){
+        if(backupPassword!=null){java.util.Arrays.fill(backupPassword,(char)0);backupPassword=null;}
     }
     private void askBackupPassword(){
         LinearLayout layout=column();layout.setPadding(px(23),px(5),px(23),px(3));
@@ -4786,18 +4821,32 @@ public class MainActivity extends Activity {
         pass.setInputType(129);layout.addView(pass,p(-1,53));
         TextView note=text("Можно оставить пустым, чтобы создать обычный ZIP без шифрования. Забытый пароль восстановить невозможно.",12,SUB);layout.addView(note);
         new FontDialog.Builder(this).setTitle("Защитить копию паролем").setView(layout)
-            .setNegativeButton("Отмена",null)
-            .setNeutralButton("Без пароля",(d,w)->{backupPassword=null;pickBackupFile();})
+            .setNegativeButton("Отмена",(d,w)->{pendingBackupEncrypted=false;clearBackupPassword();})
+            .setNeutralButton("Без пароля",(d,w)->{clearBackupPassword();pendingBackupEncrypted=false;pickBackupFile();})
             .setPositiveButton("С паролем",(d,w)->{
                 String value=pass.getText().toString();
                 if(value.length()<8){toast("Пароль должен содержать минимум 8 символов");return;}
-                backupPassword=value.toCharArray();pickBackupFile();
+                clearBackupPassword();backupPassword=value.toCharArray();pendingBackupEncrypted=true;pickBackupFile();
+            }).show();
+    }
+    private void promptBackupPasswordFor(Uri dest){
+        LinearLayout layout=column();layout.setPadding(px(23),px(5),px(23),px(3));
+        EditText pass=new EditText(this);pass.setHint("Пароль, не меньше 8 символов");pass.setSingleLine(true);
+        pass.setInputType(129);layout.addView(pass,p(-1,53));
+        TextView note=text("Приложение было пересоздано во время выбора файла, поэтому пароль нужно ввести заново. Без пароля файл не будет записан.",12,SUB);layout.addView(note);
+        new FontDialog.Builder(this).setTitle("Повторите пароль").setView(layout)
+            .setNegativeButton("Отмена",(d,w)->{pendingBackupEncrypted=false;MediaSaver.discardIncompleteDocument(this,dest);})
+            .setPositiveButton("Продолжить",(d,w)->{
+                String value=pass.getText().toString();
+                if(value.length()<8){toast("Пароль должен содержать минимум 8 символов");return;}
+                clearBackupPassword();backupPassword=value.toCharArray();startBackupExport(dest,true);
             }).show();
     }
     private void pickBackupFile(){
         Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);
         i.setType("application/octet-stream");i.addCategory(Intent.CATEGORY_OPENABLE);
-        i.putExtra(Intent.EXTRA_TITLE,"TelegramArchive-"+(fullBackupMode?"FULL":"COMPACT")+(backupPassword==null?".zip":".tgar"));
+        i.putExtra(Intent.EXTRA_TITLE,"TelegramArchive-"+(fullBackupMode?"FULL":"COMPACT")+(pendingBackupEncrypted?".tgar":".zip"));
+        pendingBackupExport=true;
         startActivityForResult(i,41);
     }
     private void dryRunPicker(){
@@ -4896,10 +4945,37 @@ public class MainActivity extends Activity {
                 }).show();
         }catch(Exception error){status.setText("Не удалось прочитать архив: "+error.getMessage());}
     }
+    private void startBackupExport(Uri uri,boolean encrypt){
+        if(restoringBackup||importing){MediaSaver.discardIncompleteDocument(this,uri);return;}
+        if(encrypt&&backupPassword==null){promptBackupPasswordFor(uri);return;}
+        final char[] password=encrypt?backupPassword:null;
+        backupPassword=null;pendingBackupEncrypted=false;
+        final boolean full=fullBackupMode;
+        final String backupName=selectedBackupName;
+        restoringBackup=true;
+        status.setText("Создаю архив в выбранном расположении…");
+        worker.execute(()->{
+            try{
+                SharedPreferences prefs=getPreferences(MODE_PRIVATE);
+                try(OutputStream raw=getContentResolver().openOutputStream(uri,"w")){
+                    if(raw==null)throw new IOException("Нет доступа к месту сохранения");
+                    if(encrypt&&password==null)throw new IOException("Пароль не сохранён — зашифрованная копия не создана");
+                    OutputStream dest=encrypt?SecureArchive.encryptedOutput(raw,password):raw;
+                    if(full)FullBackup.export(this,prefs,dest,msg->runOnUiThread(()->status.setText(msg)));
+                    else ArchiveBackup.write(this,prefs,dest,msg->runOnUiThread(()->status.setText(msg)));
+                }
+                runOnUiThread(()->{restoringBackup=false;status.setText("Сохранено: «"+backupName+"». Папка выбрана в системном окне Android. Проверь архив перед удалением исходников.");toast("Экспорт завершён");});
+            }catch(Exception error){
+                MediaSaver.discardIncompleteDocument(this,uri);
+                runOnUiThread(()->{restoringBackup=false;status.setText("Ошибка: "+error.getMessage());});
+            }finally{if(password!=null)java.util.Arrays.fill(password,(char)0);}
+        });
+    }
     private void backupAction(Uri uri,boolean restore){
         if(restoringBackup||importing)return;
         final char[] password=backupPassword;
         backupPassword=null;restoringBackup=true;
+        final boolean full=fullBackupMode;
         status.setText(restore?"Проверяю архив перед восстановлением…":"Создаю архив в выбранном расположении…");
         worker.execute(()->{
             try{
@@ -4919,12 +4995,14 @@ public class MainActivity extends Activity {
                     try(OutputStream raw=getContentResolver().openOutputStream(uri,"w")){
                         if(raw==null)throw new IOException("Нет доступа к месту сохранения");
                         OutputStream dest=password==null?raw:SecureArchive.encryptedOutput(raw,password);
-                        if(fullBackupMode)FullBackup.export(this,prefs,dest,msg->runOnUiThread(()->status.setText(msg)));
+                        if(full)FullBackup.export(this,prefs,dest,msg->runOnUiThread(()->status.setText(msg)));
                         else ArchiveBackup.write(this,prefs,dest,msg->runOnUiThread(()->status.setText(msg)));
                     }
-                    runOnUiThread(()->{restoringBackup=false;status.setText("Сохранено: «"+selectedBackupName+"». Папка выбрана в системном окне Android. Проверь архив перед удалением исходников.");toast("Экспорт завершён");});
+                    final String backupName=selectedBackupName;
+                    runOnUiThread(()->{restoringBackup=false;status.setText("Сохранено: «"+backupName+"». Папка выбрана в системном окне Android. Проверь архив перед удалением исходников.");toast("Экспорт завершён");});
                 }
             }catch(Exception error){
+                if(!restore)MediaSaver.discardIncompleteDocument(this,uri);
                 runOnUiThread(()->{restoringBackup=false;status.setText("Ошибка: "+error.getMessage());});
             }finally{if(password!=null)java.util.Arrays.fill(password,(char)0);}
         });
@@ -5026,8 +5104,12 @@ public class MainActivity extends Activity {
     @Override protected void onDestroy(){
         batchCancelled.set(true);
         if(pendingCapsulePassword!=null){java.util.Arrays.fill(pendingCapsulePassword,(char)0);pendingCapsulePassword=null;}
+        clearBackupPassword();
         if(scheduledPrefetch!=null)handler.removeCallbacks(scheduledPrefetch);
         handler.removeCallbacks(deferredReadingSave);
         handler.removeCallbacks(deferredFloatingCheck);
-        stopPlayback();worker.execute(()->db.close());worker.shutdown();mediaWorker.shutdown();super.onDestroy();}
+        stopPlayback();
+        if(db!=null)worker.execute(()->db.close());
+        if(savedStore!=null)worker.execute(()->savedStore.close());
+        worker.shutdown();mediaWorker.shutdown();super.onDestroy();}
 }

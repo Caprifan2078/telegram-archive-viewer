@@ -112,7 +112,7 @@ public final class MusicPlayerActivity extends Activity {
         buildUi();
         if(state!=null)speed=state.getFloat("speed",1f);
         speedText.setText("Скорость · "+String.format(Locale.ROOT,"%s×",speed));
-        io.execute(()->loadQueue(attachmentId));
+        runIo(()->loadQueue(attachmentId));
         ui.post(ticker);
     }
     private void buildUi(){
@@ -172,15 +172,19 @@ public final class MusicPlayerActivity extends Activity {
         notice.setMaxLines(3);panel.addView(notice,new LinearLayout.LayoutParams(-1,dp(63)));
         updateButtons();
     }
+    private void runIo(Runnable task){
+        if(isFinishing()||isDestroyed()||io.isShutdown())return;
+        try{io.execute(task);}catch(java.util.concurrent.RejectedExecutionException ignored){}
+    }
     private void loadQueue(long anchor){
         ArrayList<MusicQueue.Track> before=new ArrayList<>(),after=new ArrayList<>();
         String databaseName="default".equals(chatKey)?"telegram_archive.db":"telegram_"+chatKey+".db";
         File file=getDatabasePath(databaseName);
-        if(!file.isFile()){ui.post(()->feedback("База выбранного чата не найдена"));return;}
+        if(!file.isFile()){ui.post(()->{if(!isFinishing()&&!isDestroyed())feedback("База выбранного чата не найдена");});return;}
         try(SQLiteDatabase db=SQLiteDatabase.openDatabase(file.getAbsolutePath(),null,SQLiteDatabase.OPEN_READONLY)){
             long messageId;
             try(Cursor c=db.rawQuery("SELECT message_id FROM attachments WHERE id=? AND kind='audio'",new String[]{String.valueOf(anchor)})){
-                if(!c.moveToFirst()){ui.post(()->feedback("Трек не найден в архиве"));return;}
+                if(!c.moveToFirst()){ui.post(()->{if(!isFinishing()&&!isDestroyed())feedback("Трек не найден в архиве");});return;}
                 messageId=c.getLong(0);
             }
             String columns="SELECT a.id,a.path,m.author,m.date_text FROM attachments a JOIN messages m ON m.id=a.message_id WHERE a.kind='audio' AND ";
@@ -193,12 +197,12 @@ public final class MusicPlayerActivity extends Activity {
             }
             MusicQueue result=new MusicQueue(before,after,anchor);
             ui.post(()->{
-                if(isFinishing())return;
+                if(isFinishing()||isDestroyed())return;
                 queue=result;
                 if(queue.selected<0){feedback("Не удалось сформировать очередь музыки");return;}
                 openTrack(queue.selected);
             });
-        }catch(Exception e){ui.post(()->feedback("Ошибка чтения очереди музыки. Проверь целостность архива."));}
+        }catch(Exception e){ui.post(()->{if(!isFinishing()&&!isDestroyed())feedback("Ошибка чтения очереди музыки. Проверь целостность архива.");});}
     }
     private void openTrack(int index){
         if(queue==null||index<0||index>=queue.tracks.size())return;
@@ -211,7 +215,7 @@ public final class MusicPlayerActivity extends Activity {
         clock.setText("0:00 / 0:00");seek.setEnabled(false);seek.setProgress(0);
         art.setImageDrawable(null);setCoverVisible(false);
         feedback("Открываю оригинальный аудиофайл…");updateButtons();
-        io.execute(()->{
+        runIo(()->{
             Uri uri=null;String name=null,artistName=null;Bitmap cover=null;
             try{
                 uri=source.resolve(song.path);
@@ -327,5 +331,5 @@ public final class MusicPlayerActivity extends Activity {
         if(audio!=null)audio.abandonAudioFocus(audioFocusChange);
         super.onPause();
     }
-    @Override protected void onDestroy(){serial++;ui.removeCallbacks(ticker);releasePlayer();io.shutdownNow();super.onDestroy();}
+    @Override protected void onDestroy(){serial++;ui.removeCallbacksAndMessages(null);releasePlayer();io.shutdownNow();super.onDestroy();}
 }

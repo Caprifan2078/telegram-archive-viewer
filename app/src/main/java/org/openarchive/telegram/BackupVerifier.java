@@ -31,14 +31,15 @@ final class BackupVerifier {
         try{
             DryRun report=new DryRun();
             try(InputStream source=SecureArchive.openInput(context,uri,password)){
-                scanBackup(context,source,stage,report,progress);
+                scanBackup(context,source,stage,report,progress,0);
             }
             return report;
         }finally{ArchiveFileImport.deleteTree(stage);}
     }
-    private static void scanBackup(Context context,InputStream source,File stage,DryRun result,Progress progress)throws Exception {
-        boolean full=false;File inner=null;JSONObject manifest=null;
+    private static void scanBackup(Context context,InputStream source,File stage,DryRun result,Progress progress,int depth)throws Exception {
+        boolean full=false;File inner=null;JSONObject manifest=null;JSONObject compactManifest=null;
         MediaIntegrity mediaHash=new MediaIntegrity();MediaIntegrity customHash=new MediaIntegrity();MediaIntegrity noteHash=new MediaIntegrity();long mediaBytes=0;int mediaFiles=0;
+        HashMap<String,String> databaseDigests=new HashMap<>();HashMap<String,Long> databaseLengths=new HashMap<>();
         java.util.HashSet<String> entries=new java.util.HashSet<>();
         InputStream keep=new FilterInputStream(source){@Override public void close()throws IOException{}};
         try(ZipInputStream zip=new ZipInputStream(new BufferedInputStream(keep,128*1024))){
@@ -55,19 +56,30 @@ final class BackupVerifier {
                 if(media){mediaHash.begin(name);mediaFiles++;}
                 if(name.startsWith("note_files/"))noteHash.begin(name);
                 if(name.startsWith("custom/"))customHash.begin(name);
-                ByteArrayOutputStream fullManifestBytes=name.equals("full-manifest.json")?new ByteArrayOutputStream():null;
-                if(innerMeta){full=true;inner=new File(stage,"metadata.zip");}
+                ByteArrayOutputStream manifestBytes=(name.equals("full-manifest.json")||name.equals("manifest.json"))?new ByteArrayOutputStream():null;
+                if(innerMeta){
+                    if(depth>=1)throw new IOException("Вложенный metadata.zip недопустим");
+                    full=true;inner=new File(stage,"metadata-"+depth+".zip");
+                }
                 File extracted=database?new File(stage,name.replace('/','_')):innerMeta?inner:null;
                 if(extracted!=null){
+                    MessageDigest dbSha=database?MessageDigest.getInstance("SHA-256"):null;
                     try(OutputStream out=new FileOutputStream(extracted)){
                         byte[] buf=new byte[65536];int n;long size=0;
                         while((n=zip.read(buf))!=-1){
                             size+=n;result.bytes+=n;
                             if(size>3L*1024*1024*1024)throw new IOException("Временная база слишком велика");
+                            if(result.bytes>90L*1024*1024*1024)throw new IOException("Архив слишком велик");
                             out.write(buf,0,n);
+                            if(dbSha!=null)dbSha.update(buf,0,n);
                         }
                     }
-                    if(database)checkDatabase(extracted,name,result);
+                    if(database){
+                        StringBuilder sha=new StringBuilder(64);
+                        for(byte b:dbSha.digest())sha.append(String.format(Locale.ROOT,"%02x",b&255));
+                        databaseDigests.put(name,sha.toString());databaseLengths.put(name,extracted.length());
+                        checkDatabase(extracted,name,result);
+                    }
                 }else{
                     byte[] buf=new byte[65536];int n;
                     while((n=zip.read(buf))!=-1){
@@ -75,7 +87,7 @@ final class BackupVerifier {
                         if(media){mediaHash.update(buf,0,n);mediaBytes+=n;}
                         if(name.startsWith("custom/"))customHash.update(buf,0,n);
                         if(name.startsWith("note_files/"))noteHash.update(buf,0,n);
-                        if(fullManifestBytes!=null){if(fullManifestBytes.size()+n>2*1024*1024)throw new IOException("Манифест слишком велик");fullManifestBytes.write(buf,0,n);}
+                        if(manifestBytes!=null){if(manifestBytes.size()+n>2*1024*1024)throw new IOException("Манифест слишком велик");manifestBytes.write(buf,0,n);}
                         if(result.bytes>90L*1024*1024*1024)throw new IOException("Архив слишком велик");
                     }
                     if(media)result.mediaFiles++;
@@ -84,7 +96,10 @@ final class BackupVerifier {
                 if(media)mediaHash.end();
                 if(name.startsWith("custom/"))customHash.end();
                 if(name.startsWith("note_files/"))noteHash.end();
-                if(fullManifestBytes!=null)manifest=new JSONObject(fullManifestBytes.toString("UTF-8"));
+                if(manifestBytes!=null){
+                    JSONObject parsed=new JSONObject(manifestBytes.toString("UTF-8"));
+                    if("manifest.json".equals(name))compactManifest=parsed;else manifest=parsed;
+                }
                 if(count%250==0)progress.onProgress("Пробное восстановление: "+count+" файлов");
             }
         }
@@ -98,7 +113,17 @@ final class BackupVerifier {
             if(manifest.has("noteFiles")&&!noteHash.hex().equalsIgnoreCase(manifest.getString("noteSha256")))throw new IOException("Не совпали файлы заметок");
             if(manifest.has("customSha256")&&!customHash.hex().equalsIgnoreCase(manifest.getString("customSha256")))throw new IOException("Не совпала контрольная сумма аватаров");
             if(inner==null||!inner.isFile())throw new IOException("Отсутствует metadata.zip");
-            try(InputStream nested=new FileInputStream(inner)){scanBackup(context,nested,stage,result,progress);}
+            try(InputStream nested=new FileInputStream(inner)){scanBackup(context,nested,stage,result,progress,depth+1);}
+        }else{
+            if(compactManifest==null||!"telegram-archive-metadata".equals(compactManifest.optString("format"))||
+                compactManifest.optInt("version")!=ArchiveBackup.VERSION)
+                throw new IOException("Некорректный манифест метаданных");
+            JSONArray chats=compactManifest.getJSONArray("chats");
+            if(chats.length()>1000)throw new IOException("Слишком много переписок");
+            HashSet<String> listed=new HashSet<>();
+            verifyCompactDb(compactManifest.getJSONObject("notes"),"db/notes.sqlite",databaseLengths,databaseDigests,listed);
+            for(int i=0;i<chats.length();i++)verifyCompactDb(chats.getJSONObject(i),"db/chat-"+i+".sqlite",databaseLengths,databaseDigests,listed);
+            if(listed.size()!=databaseLengths.size())throw new IOException("Лишний файл базы данных вне манифеста");
         }
         if(result.chats==0)throw new IOException("Не найдены проверяемые переписки");
     }
@@ -136,6 +161,9 @@ final class BackupVerifier {
                     }
                 }
                 for(String[] pair:new String[][]{{"messages","messages"},{"favorites","favorites"},{"pins","pins"}}){
+                    try(Cursor exists=db.rawQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",new String[]{pair[0]})){
+                        if(!exists.moveToFirst())continue;
+                    }
                     try(Cursor c=db.rawQuery("SELECT COUNT(*) FROM "+pair[0],null)){
                         if(c.moveToFirst()){
                             int n=c.getInt(0);

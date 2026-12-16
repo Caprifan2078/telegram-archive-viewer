@@ -29,7 +29,7 @@ class DocumentFolder {
     DocumentFolder(ContentResolver r,java.io.File root) {
         resolver=r;tree=null;localRoot=root;rootId=root.getAbsolutePath();folderIds.put("",rootId);
     }
-    List<Entry> children(String parentId) {
+    synchronized List<Entry> children(String parentId) {
         if(localRoot!=null){ArrayList<Entry> out=new ArrayList<>();java.io.File[] files=new java.io.File(parentId).listFiles();if(files!=null)for(java.io.File f:files)out.add(new Entry(f.getAbsolutePath(),f.getName(),f.isDirectory()?DocumentsContract.Document.MIME_TYPE_DIR:"application/octet-stream"));return out;}
         ArrayList<Entry> result=new ArrayList<>();
         Uri uri=DocumentsContract.buildChildDocumentsUriUsingTree(tree,parentId);
@@ -42,7 +42,7 @@ class DocumentFolder {
     }
     String rootId(){ return rootId; }
     Uri uriFor(String id) { return localRoot!=null?Uri.fromFile(new java.io.File(id)):DocumentsContract.buildDocumentUriUsingTree(tree,id); }
-    List<Entry> htmlParts() {
+    synchronized List<Entry> htmlParts() {
         List<Entry> parts=new ArrayList<>();
         for(Entry e:children(rootId))if(e.name.matches("(?i)^messages\\d*\\.html$"))parts.add(e);
         Collections.sort(parts,(a,b)->Integer.compare(partNo(a.name),partNo(b.name)));
@@ -53,7 +53,7 @@ class DocumentFolder {
         try{return n.isEmpty()?1:Integer.parseInt(n);}catch(Exception e){return Integer.MAX_VALUE;}
     }
     /** Resolve relative export path on demand; reject directory traversal and external URLs. */
-    Uri resolve(String relative) {
+    synchronized Uri resolve(String relative) {
         if(relative==null||relative.isEmpty())return null;
         String s=Uri.decode(relative).replace('\\','/');
         while(s.startsWith("./"))s=s.substring(2);
